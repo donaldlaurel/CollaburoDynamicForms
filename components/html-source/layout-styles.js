@@ -1,4 +1,4 @@
-/** Layout style filter cards (Round / Rectangular / Theater / … / Others). */
+/** Layout style filter cards (Round / Rectangular / Theater / … / Custom). */
 
 export const LAYOUT_STYLE_ORDER = [
   "circular",
@@ -23,7 +23,8 @@ export const LAYOUT_STYLE_LABELS = {
   cocktail: "Cocktail",
   bazaar: "Bazaar",
   ceremony: "Ceremony",
-  others: "Others",
+  others: "Custom",
+  custom: "Custom",
 };
 
 export const LAYOUT_STYLE_HEADINGS = {
@@ -36,7 +37,8 @@ export const LAYOUT_STYLE_HEADINGS = {
   cocktail: "Cocktail",
   bazaar: "Bazaar",
   ceremony: "Ceremony",
-  others: "Others",
+  others: "Custom",
+  custom: "Custom",
 };
 
 export const LAYOUT_STYLE_BLURBS = {
@@ -97,10 +99,11 @@ export function layoutStyleLabel(style) {
 }
 
 export function isOthersLayoutStyle(style) {
-  return String(style || "").toLowerCase() === "others";
+  const key = String(style || "").toLowerCase();
+  return key === "others" || key === "custom";
 }
 
-/** Styles that have at least one matching floor plan for this area (Others always included). */
+/** Styles that have at least one matching floor plan for this area (Custom always included). */
 export function visibleLayoutStyles(layouts = []) {
   const present = new Set();
   (layouts || []).forEach((layout) => {

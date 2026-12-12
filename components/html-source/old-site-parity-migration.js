@@ -17,7 +17,7 @@ import {
   inferLayoutStyle,
 } from "./layout-styles";
 
-export const OLD_SITE_PARITY_VERSION = 7;
+export const OLD_SITE_PARITY_VERSION = 8;
 
 const SYS_VENUE_SOURCE = "__sys:venue";
 
@@ -170,6 +170,7 @@ export function migrateToOldSiteParity(input = {}) {
   if (currentVersion < 5) applyV5(state, parityContext(state), log);
   if (currentVersion < 6) applyV6(state, parityContext(state), log);
   if (currentVersion < 7) applyV7(state, parityContext(state), log);
+  if (currentVersion < 8) applyV8(state, parityContext(state), log);
 
   state.siteSettings = {
     ...(state.siteSettings || {}),
@@ -1856,5 +1857,23 @@ function seedMissingDateFields(eventStep, log) {
   fields.splice(insertAt, 0, ...missing);
   eventStep.fields = fields;
   log(`Added missing Date of Event field(s): ${missing.map((f) => f.label).join(", ")}.`);
+}
+
+function applyV8(state, ctx, log) {
+  // Keep stored style key as "others" for compatibility; UI labels read "Custom".
+  // Normalize any accidental "custom" keys back onto the shared "others" bucket.
+  let renamed = 0;
+  (ctx.steps || []).forEach((step) => {
+    if (step.stepType !== "layout" || !step.floorLayouts) return;
+    Object.values(step.floorLayouts).forEach((plan) => {
+      (plan.layouts || []).forEach((layout) => {
+        if (String(layout.layoutStyle || "").toLowerCase() !== "custom") return;
+        layout.layoutStyle = "others";
+        renamed += 1;
+      });
+    });
+  });
+  if (renamed) log(`Normalized ${renamed} Custom layout style key(s) to others.`);
+  void ctx;
 }
 
