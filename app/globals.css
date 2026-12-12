@@ -2938,6 +2938,9 @@ input[type="number"][step="0.01"]::-webkit-outer-spin-button{-webkit-appearance:
 .cv-progress-dot{position:relative;width:28px;height:28px;border-radius:50%;display:grid;place-items:center;font-size:12px;font-weight:700;color:#fff;background:#999;flex-shrink:0;transition:background .2s}
 .cv-progress-dot.active{background:var(--accent)}
 .cv-progress-dot.saved,.cv-progress-dot.done{background:#ffd0ad;color:#6f350f}
+.cv-layout-alert-badge{position:absolute;top:-6px;right:-8px;min-width:16px;height:16px;padding:0 4px;border-radius:999px;background:#d92d20;color:#fff;font-size:11px;font-weight:800;line-height:16px;display:inline-grid;place-items:center;box-shadow:0 0 0 2px #fff;z-index:2}
+.cv-layout-ready-sticky{display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin:10px 0 0;padding:10px 12px;border-radius:8px;background:#e8f6ee;border:1px solid #b7e0c5;font-size:13px;line-height:1.4}
+.cv-layout-ready-sticky strong{color:#1f7a45}
 .cv-progress-check{position:absolute;right:-2px;bottom:-1px;width:13px;height:13px;border-radius:999px;display:grid;place-items:center;background:var(--accent);color:#fff;border:2px solid #fff;font-size:8px;font-weight:900;line-height:1}
 .cv-progress-label{font-size:12px;font-weight:500;color:#6b6b6b;margin-left:7px;transition:color .2s}
 .cv-progress-label.active{color:#1a1a1a;font-weight:600}

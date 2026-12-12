@@ -1904,18 +1904,136 @@ function layoutRecommendationFieldsForStep(step = {}, venueId = "") {
 
 function getLayoutRentalRecommendations(layout = {}, fields = LAYOUT_RENTAL_RECOMMENDATION_FIELDS) {
   const counts = { ...(layout.rentalRecommendations || {}) };
-  const text = layout.recommendedDescription || "";
+  const text = [layout.recommendedDescription, layout.includesText, layout.chairsText]
+    .filter(Boolean)
+    .join("\n");
+  const lines = String(text || "")
+    .split(/<\/?\s*br\s*\/?>|\n/i)
+    .map((line) => line.trim())
+    .filter(Boolean);
   fields.forEach((field) => {
     if (Number(counts[field.key] || 0) > 0) return;
     for (const alias of field.aliases) {
-      const match = text.match(new RegExp("(\\d+)\\s+" + alias.source, "i"));
-      if (match) {
-        counts[field.key] = Number(match[1] || 0);
-        break;
+      const spaced = new RegExp("(\\d+)\\s+" + alias.source, "i");
+      const times = new RegExp("(\\d+)\\s*x\\s*.*?" + alias.source, "i");
+      for (const line of lines.length ? lines : [text]) {
+        const match = line.match(spaced) || line.match(times);
+        if (match) {
+          counts[field.key] = Number(match[1] || 0);
+          return;
+        }
       }
     }
   });
+  // Prefer a concrete chair catalog item when the includes name a known type.
+  if (!Object.keys(counts).some((key) => key.startsWith("rc_") && Number(counts[key] || 0) > 0)) {
+    const chairMatch = String(text).match(/(\d+)\s*(?:x\s*)?(.+?)\s*chairs?/i);
+    if (chairMatch) {
+      const qty = Number(chairMatch[1] || 0);
+      const name = String(chairMatch[2] || "").toLowerCase();
+      const mapped = fields.find((field) => {
+        const label = String(field.label || field.item?.name || "").toLowerCase();
+        if (!qty || !/chair/i.test(label)) return false;
+        if (/venue|rust/.test(name) && /venue|rust/.test(label)) return true;
+        if (/phoenix.*crystal|crystal.*phoenix/.test(name) && /phoenix.*crystal/.test(label)) return true;
+        if (/phoenix.*black/.test(name) && /phoenix.*black/.test(label)) return true;
+        if (/gold.*chiavari|gold.*chivalry/.test(name) && /gold.*chiavari/.test(label)) return true;
+        if (/silver.*chiavari|silver.*chivalry/.test(name) && /silver.*chiavari/.test(label)) return true;
+        if (/clear.*chiavari|clear.*chivalry|crystal chiavari/.test(name) && /crystal chiavari|clear.*chiavari/.test(label)) return true;
+        if (/black folding/.test(name) && /black folding/.test(label)) return true;
+        if (/white folding/.test(name) && /white folding/.test(label)) return true;
+        if (/white resin|white seats/.test(name) && /white resin|white seat/.test(label)) return true;
+        return false;
+      });
+      if (mapped) counts[mapped.key] = qty;
+      else if (!Number(counts.chairs || 0)) counts.chairs = qty;
+    }
+  }
   return counts;
+}
+
+function layoutOfferNoticesAwaiting(answers = {}) {
+  return Object.values(answers._layoutOfferNotices || {}).some((notice) => notice && notice.state === "awaiting");
+}
+
+function layoutOfferNoticesReady(answers = {}) {
+  return Object.values(answers._layoutOfferNotices || {}).some((notice) => notice && notice.state === "ready");
+}
+
+function venueLayoutFloorReady(answers = {}, venueId = "", layoutAreas = []) {
+  if (!venueId) return true;
+  const notices = answers._layoutOfferNotices || {};
+  const selected = answers._selectedLayouts || {};
+  const areas = (layoutAreas || []).filter((area) => area.venueId === venueId || area.id === venueId);
+  // Venues with no floor-layout area keep rentals available.
+  if (!areas.length) return notices[venueId]?.state !== "awaiting";
+  return areas.every((area) => {
+    if (notices[area.id]?.state === "awaiting") return false;
+    return !!selected[area.id];
+  });
+}
+
+function applyLayoutRecommendationsToRentalState(fields = [], venueId = "", recommendations = {}, existing = {}) {
+  let next = { ...(existing || {}) };
+  const itemIds = [];
+  fields.forEach((field) => {
+    const mode = rentalGroupDisplayMode(field);
+    if (mode === "repeatable_rows") return;
+    const items = workflowRentalCatalogItems(field.rentalGroup || field.label, venueId);
+    items.forEach((item) => {
+      const qty = layoutRecommendationCountForItem(item, recommendations);
+      if (!(qty > 0)) return;
+      itemIds.push(item.id);
+      const fieldState = next[field.id] || {};
+      const itemValues = { ...(fieldState.itemValues || {}) };
+      const prev = itemValues[item.id] || {};
+      const groupValues = { ...(prev.optionGroups || {}) };
+      (item.optionGroups || []).forEach((group) => {
+        if (["quantity", "number"].includes(group.type)) groupValues[group.id] = qty;
+      });
+      itemValues[item.id] = { ...prev, quantity: qty, optionGroups: groupValues };
+      next[field.id] = {
+        ...fieldState,
+        groupSelected: mode === "separate_items" ? fieldState.groupSelected : true,
+        selectedItems: { ...(fieldState.selectedItems || {}), [item.id]: true },
+        itemValues,
+      };
+    });
+  });
+  if (!itemIds.length) return existing;
+  return reconcileRentalPackageIncludes(existing, next, fields, venueId);
+}
+
+function clearLayoutRecommendationRentalState(fields = [], venueId = "", existing = {}) {
+  const next = { ...(existing || {}) };
+  let changed = false;
+  fields.forEach((field) => {
+    const fieldState = next[field.id];
+    if (!fieldState) return;
+    const items = workflowRentalCatalogItems(field.rentalGroup || field.label, venueId);
+    const recommendable = items.filter((item) => rentalLayoutRecommendationEnabled(item));
+    if (!recommendable.length) return;
+    const selectedItems = { ...(fieldState.selectedItems || {}) };
+    const itemValues = { ...(fieldState.itemValues || {}) };
+    recommendable.forEach((item) => {
+      if (selectedItems[item.id]) {
+        delete selectedItems[item.id];
+        changed = true;
+      }
+      if (itemValues[item.id]) {
+        delete itemValues[item.id];
+        changed = true;
+      }
+    });
+    const stillSelected = Object.keys(selectedItems).length > 0;
+    next[field.id] = {
+      ...fieldState,
+      selectedItems,
+      itemValues,
+      groupSelected: stillSelected ? fieldState.groupSelected : false,
+    };
+  });
+  return changed ? next : existing;
 }
 
 function layoutRecommendationCountForItem(item, recommendations = {}) {
@@ -12425,11 +12543,13 @@ function VenuePreviewBody({ step, answers, allSteps, onVenueCost, onAnswer, vali
   };
 
   // Clamp time to booking hours
-  const clampTime = (venue, timeVal, dateStr) => {
+  const clampTime = (venue, timeVal, dateStr, { preserveMidnight = false } = {}) => {
+    const normalized = String(timeVal || "").slice(0, 5);
+    if (preserveMidnight && (normalized === "00:00" || normalized === "0:00")) return "00:00";
     const hrs = getHoursForDate(venue, dateStr);
     if (!hrs || hrs === "closed" || !timeVal) return timeVal;
-    if (timeVal < hrs.open) return hrs.open;
-    if (timeVal > hrs.close) return hrs.close;
+    if (normalized && normalized < hrs.open) return hrs.open;
+    if (normalized && normalized > hrs.close) return hrs.close;
     return timeVal;
   };
   const copyBookingFromVenueAbove = (targetVenue, sourceVenue) => {
@@ -12452,9 +12572,9 @@ function VenuePreviewBody({ step, answers, allSteps, onVenueCost, onAnswer, vali
     setVenueWarning(targetVenue.id, "");
     setVenueBooking(targetVenue.id, {
       startDate: sourceBooking.startDate || "",
-      startTime: clampTime(targetVenue, sourceBooking.startTime || "", sourceBooking.startDate),
+      startTime: clampTime(targetVenue, sourceBooking.startTime || "", sourceBooking.startDate, { preserveMidnight: true }),
       endDate: sourceBooking.endDate || "",
-      endTime: clampTime(targetVenue, sourceBooking.endTime || "", sourceBooking.endDate),
+      endTime: clampTime(targetVenue, sourceBooking.endTime || "", sourceBooking.endDate, { preserveMidnight: true }),
     });
   };
   const maxAdditionalDatesForVenue = (venue) => Math.max(0, Number(venue?.maxAdditionalDates || 0));
@@ -12973,14 +13093,13 @@ function sameEventType(a, b) {
 }
 
 // ----- Layout Preview Body (for stepType === "layout" inside ClientPreview) -----
-function LayoutPreviewBody({ step, allSteps, answers, onAnswer, onLayoutRecommendations, offersGate = false }) {
+function LayoutPreviewBody({ step, allSteps, answers, onAnswer, onLayoutRecommendations, onLayoutRentalsAutofill, offersGate = false }) {
   const Ic = window.Icons;
   const spaceReqs = step.spaceRequirements || [];
   const floorLayouts = step.floorLayouts || {};
   const customLayoutSpaces = step.layoutSpaces || [];
   const layoutRentalRecommendationFieldsForVenue = (venueId) => layoutRecommendationFieldsForStep(step, venueId);
   const [selectedSpaceReqs, setSelectedSpaceReqs] = React.useState([]);
-  const [styleUnlocked, setStyleUnlocked] = React.useState({});
   const selectedLayouts = answers._selectedLayouts || {};
   const otherPlans = answers._layoutOtherPlans || {};
   const selectedStyles = answers._selectedLayoutStyles || {};
@@ -13086,22 +13205,40 @@ function LayoutPreviewBody({ step, allSteps, answers, onAnswer, onLayoutRecommen
     layoutImageUrls.forEach(preloadImage);
   }, [layoutImageUrls.join("|")]);
 
-  const applySelectedLayouts = (next) => {
+  const applySelectedLayouts = (next, { autofillAreaId = null, clearAreaId = null } = {}) => {
     onAnswer?.("_selectedLayouts", next);
     const byVenue = {};
+    const byParentVenue = {};
     const aggregate = Object.entries(next).reduce((sum, [areaId, selectedLayoutId]) => {
+      if (String(selectedLayoutId || "").startsWith("_other_")) return sum;
       const layout = (floorLayouts[areaId]?.layouts || []).find((l) => l.id === selectedLayoutId);
       if (!layout) return sum;
       const area = venueAreas.find((candidate) => candidate.id === areaId);
-      const fieldsForVenue = layoutRentalRecommendationFieldsForVenue(area?.venueId || areaId);
+      const parentVenueId = area?.venueId || areaId;
+      const fieldsForVenue = layoutRentalRecommendationFieldsForVenue(parentVenueId);
       const counts = getLayoutRentalRecommendations(layout, fieldsForVenue);
       byVenue[areaId] = addLayoutRecommendations(byVenue[areaId] || {}, counts);
+      byParentVenue[parentVenueId] = addLayoutRecommendations(byParentVenue[parentVenueId] || {}, counts);
       return addLayoutRecommendations(sum, counts);
     }, {});
-    onLayoutRecommendations?.({ ...aggregate, __byVenue: byVenue });
+    const recommendations = { ...aggregate, __byVenue: { ...byVenue, ...byParentVenue } };
+    onLayoutRecommendations?.(recommendations);
+    if (clearAreaId) {
+      const area = venueAreas.find((candidate) => candidate.id === clearAreaId);
+      onLayoutRentalsAutofill?.({ venueId: area?.venueId || clearAreaId, clear: true });
+    }
+    if (autofillAreaId) {
+      const area = venueAreas.find((candidate) => candidate.id === autofillAreaId);
+      const venueId = area?.venueId || autofillAreaId;
+      const counts = recommendations.__byVenue?.[autofillAreaId] || recommendations.__byVenue?.[venueId] || {};
+      onLayoutRentalsAutofill?.({ venueId, recommendations: counts, clear: false });
+    }
   };
   const selectLayout = (areaId, layoutId) => {
-    applySelectedLayouts({ ...selectedLayouts, [areaId]: layoutId });
+    applySelectedLayouts({ ...selectedLayouts, [areaId]: layoutId }, {
+      autofillAreaId: layoutId && !String(layoutId).startsWith("_other_") ? areaId : null,
+      clearAreaId: String(layoutId || "").startsWith("_other_") ? areaId : null,
+    });
     if (offersGate && layoutId && layoutId !== `_other_${areaId}`) {
       const notices = { ...layoutOfferNotices };
       const prev = notices[areaId] || {};
@@ -13113,10 +13250,9 @@ function LayoutPreviewBody({ step, allSteps, answers, onAnswer, onLayoutRecommen
   };
   const selectStyle = (areaId, style) => {
     onAnswer?.("_selectedLayoutStyles", { ...selectedStyles, [areaId]: style });
-    setStyleUnlocked((prev) => ({ ...prev, [areaId]: false }));
     const nextLayouts = { ...selectedLayouts };
     delete nextLayouts[areaId];
-    applySelectedLayouts(nextLayouts);
+    applySelectedLayouts(nextLayouts, { clearAreaId: areaId });
     if (offersGate && style && !isOthersLayoutStyle(style)) {
       const offered = Array.isArray(layoutOffers[areaId]) ? layoutOffers[areaId] : [];
       const matching = layoutsForStyle(venueAreas.find((a) => a.id === areaId)?.layouts || [], style)
@@ -13150,7 +13286,7 @@ function LayoutPreviewBody({ step, allSteps, answers, onAnswer, onLayoutRecommen
     applySelectedLayouts(next);
   }, [hiddenSelectionAreaIds.join("|")]);
 
-  // Others style maps to the upload path (same as the legacy "Others" radio).
+  // Others/Custom style maps to the upload path (same as the legacy "Others" radio).
   React.useEffect(() => {
     venueAreas.forEach((area) => {
       if (!isOthersLayoutStyle(selectedStyles[area.id])) return;
@@ -13158,6 +13294,24 @@ function LayoutPreviewBody({ step, allSteps, answers, onAnswer, onLayoutRecommen
       selectLayout(area.id, `_other_${area.id}`);
     });
   }, [JSON.stringify(selectedStyles), venueAreas.map((a) => a.id).join("|")]);
+
+  // Resume / already-selected floors: refresh recommendations and autofill rentals once.
+  const didResumeAutofillRef = React.useRef(false);
+  React.useEffect(() => {
+    if (didResumeAutofillRef.current) return;
+    const seeded = Object.entries(selectedLayouts).filter(([, layoutId]) => layoutId && !String(layoutId).startsWith("_other_"));
+    if (!seeded.length || !venueAreas.length) return;
+    didResumeAutofillRef.current = true;
+    applySelectedLayouts(selectedLayouts);
+    seeded.forEach(([areaId]) => {
+      const area = venueAreas.find((candidate) => candidate.id === areaId);
+      const layout = (floorLayouts[areaId]?.layouts || []).find((item) => item.id === selectedLayouts[areaId]);
+      if (!layout) return;
+      const venueId = area?.venueId || areaId;
+      const counts = getLayoutRentalRecommendations(layout, layoutRentalRecommendationFieldsForVenue(venueId));
+      onLayoutRentalsAutofill?.({ venueId, recommendations: counts, clear: false });
+    });
+  }, [venueAreas.map((a) => a.id).join("|"), JSON.stringify(selectedLayouts)]);
 
   const readyNoticeAreas = venueAreas.filter((area) => layoutOfferNotices[area.id]?.state === "ready");
   const selectedLayoutSummary = venueAreas
@@ -13244,7 +13398,6 @@ function LayoutPreviewBody({ step, allSteps, answers, onAnswer, onLayoutRecommen
         const styleKeys = visibleLayoutStyles(area.layouts);
         const useStyleCards = area.layouts.some((layout) => inferLayoutStyle(layout));
         const chosenStyle = selectedStyles[area.id] || "";
-        const styleLocked = !!chosenStyle && !styleUnlocked[area.id];
         const offeredIds = Array.isArray(layoutOffers[area.id]) ? layoutOffers[area.id] : null;
         let styleLayouts = chosenStyle && !isOthersLayoutStyle(chosenStyle)
           ? layoutsForStyle(area.layouts, chosenStyle)
@@ -13266,47 +13419,23 @@ function LayoutPreviewBody({ step, allSteps, answers, onAnswer, onLayoutRecommen
 
             {useStyleCards && (
               <div style={{ marginBottom: 16 }}>
-                <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 12, marginBottom: 10 }}>
-                  <div style={{ fontSize: 13, fontWeight: 650 }}>
-                    {chosenStyle ? `Selected layout type: ${layoutStyleLabel(chosenStyle)}` : "Choose a layout type"}
-                  </div>
-                  {chosenStyle && (
-                    <button
-                      type="button"
-                      className="btn sm ghost"
-                      onClick={() => setStyleUnlocked((prev) => ({ ...prev, [area.id]: true }))}
-                    >
-                      Change Layout Type
-                    </button>
-                  )}
+                <div style={{ fontSize: 13, fontWeight: 650, marginBottom: 10 }}>
+                  {chosenStyle ? `Selected layout type: ${layoutStyleLabel(chosenStyle)}` : "Choose a layout type"}
                 </div>
-                {(!chosenStyle || styleUnlocked[area.id]) && (
-                  <div className="cv-layout-style-grid">
-                    {styleKeys.map((style) => (
-                      <button
-                        key={style}
-                        type="button"
-                        className={"cv-layout-style-card" + (chosenStyle === style ? " is-selected" : "")}
-                        onClick={() => selectStyle(area.id, style)}
-                      >
-                        <img src={LAYOUT_STYLE_CARD_SRC[style]} alt="" width={120} height={120} loading="lazy" decoding="async" />
-                        <span className="cv-layout-style-label">{LAYOUT_STYLE_HEADINGS[style] || layoutStyleLabel(style)}</span>
-                        <span className="cv-layout-style-blurb">{LAYOUT_STYLE_BLURBS[style] || ""}</span>
-                      </button>
-                    ))}
-                  </div>
-                )}
-                {chosenStyle && styleLocked && (
-                  <div className="cv-layout-style-grid is-locked">
-                    {styleKeys.filter((style) => style === chosenStyle).map((style) => (
-                      <div key={style} className="cv-layout-style-card is-selected is-static">
-                        <img src={LAYOUT_STYLE_CARD_SRC[style]} alt="" width={120} height={120} loading="lazy" decoding="async" />
-                        <span className="cv-layout-style-label">{LAYOUT_STYLE_HEADINGS[style] || layoutStyleLabel(style)}</span>
-                        <span className="cv-layout-style-blurb">{LAYOUT_STYLE_BLURBS[style] || ""}</span>
-                      </div>
-                    ))}
-                  </div>
-                )}
+                <div className="cv-layout-style-grid">
+                  {styleKeys.map((style) => (
+                    <button
+                      key={style}
+                      type="button"
+                      className={"cv-layout-style-card" + (chosenStyle === style ? " is-selected" : "")}
+                      onClick={() => selectStyle(area.id, style)}
+                    >
+                      <img src={LAYOUT_STYLE_CARD_SRC[style]} alt="" width={120} height={120} loading="lazy" decoding="async" />
+                      <span className="cv-layout-style-label">{LAYOUT_STYLE_HEADINGS[style] || layoutStyleLabel(style)}</span>
+                      <span className="cv-layout-style-blurb">{LAYOUT_STYLE_BLURBS[style] || ""}</span>
+                    </button>
+                  ))}
+                </div>
               </div>
             )}
 
@@ -13331,13 +13460,13 @@ function LayoutPreviewBody({ step, allSteps, answers, onAnswer, onLayoutRecommen
                   ))}
                   {!useStyleCards && area.layouts.length === 0 && (
                     <div style={{ fontSize: 12, color: "var(--ink-3)", lineHeight: 1.5 }}>
-                      No suggested layouts match your event type and number of guests. Choose Others to describe your setup.
+                      No suggested layouts match your event type and number of guests. Choose Custom to describe your setup.
                     </div>
                   )}
                   {!useStyleCards && (
                     <label style={{ display: "flex", alignItems: "flex-start", gap: 8, fontSize: 13, cursor: "pointer", padding: "6px 0" }}>
                       <input type="radio" name={"layout_" + area.id} checked={chosenId === "_other_" + area.id} onChange={() => selectLayout(area.id, "_other_" + area.id)} style={{ accentColor: "var(--accent)", marginTop: 2 }} />
-                      <span>Others</span>
+                      <span>Custom</span>
                     </label>
                   )}
                 </div>
@@ -14712,10 +14841,17 @@ function ClientRentalGroupsPreview({ fields, value, onChange, title, layoutRecom
   );
 }
 
-function ClientVenueRentalGroupsPreview({ fields, value, onChange, title, layoutRecommendations, venues = [], venueBookings = {}, fieldErrors = {} }) {
+function ClientVenueRentalGroupsPreview({ fields, value, onChange, title, layoutRecommendations, venues = [], venueBookings = {}, fieldErrors = {}, venueGate = null, awaitingOffers = false }) {
   const rentalValue = value || {};
   const scopedVenues = (venues || []).filter((venue) => venue && venue.id);
   if (scopedVenues.length === 0) {
+    if (awaitingOffers) {
+      return (
+        <div className="cv-rental-layout-pending" style={{ padding: "14px 16px", borderRadius: 8, background: "var(--surface-2)", border: "1px solid var(--line)", fontSize: 13, lineHeight: 1.5 }}>
+          Space Content Rentals will appear after floor-layout options are ready and a layout is selected. Amounts show as TBD ($0) until then.
+        </div>
+      );
+    }
     return (
       <ClientRentalGroupsPreview
         fields={fields}
@@ -14741,9 +14877,19 @@ function ClientVenueRentalGroupsPreview({ fields, value, onChange, title, layout
       },
     });
   };
+  const visibleVenues = scopedVenues.filter((venue) => (typeof venueGate === "function" ? venueGate(venue) : true));
+  if (visibleVenues.length === 0) {
+    return (
+      <div className="cv-rental-layout-pending" style={{ padding: "14px 16px", borderRadius: 8, background: "var(--surface-2)", border: "1px solid var(--line)", fontSize: 13, lineHeight: 1.5 }}>
+        {awaitingOffers
+          ? "Space Content Rentals are TBD ($0) while we prepare floor-layout options. Choose a layout once options are ready to unlock rentals."
+          : "Select a floor layout above to unlock Space Content Rentals for each space."}
+      </div>
+    );
+  }
   return (
     <div className="cv-rental-venue-stack">
-      {scopedVenues.map((venue) => {
+      {visibleVenues.map((venue) => {
         const venueRecommendations = layoutRecommendations?.__byVenue?.[venue.id] || layoutRecommendations;
         return (
           <section className="cv-rental-venue-section" key={venue.id}>
@@ -14817,7 +14963,7 @@ function CheckoutPreviewBody({ step, costData, value, onChange, onBreakdown, sum
   const splitContent = splitSpaceContentCost(costData);
   const visibleQuoteRows = [
     ["spaceRental", "Space Rental", costData.spaceRentalTotal, costData.spaceLines],
-    ["spaceContentRentals", "Space Content Rentals", splitContent.rentalsTotal, splitContent.rentalLines],
+    ["spaceContentRentals", costData.layoutRentalsTbd ? "Space Content Rentals (TBD)" : "Space Content Rentals", splitContent.rentalsTotal, splitContent.rentalLines],
     ["spaceExtraCosts", "Space Extra Costs", splitContent.extrasTotal, splitContent.extrasLines],
     ["cateringCost", "Catering Cost", costData.cateringTotal, costData.cateringLines],
     ["setupServiceCost", "Set up Service Cost", costData.setupTotal, costData.setupLines],
@@ -15129,6 +15275,52 @@ function ClientPreview({ steps, pricingRules, siteSettings, onSubmitRequest, onC
       window.removeEventListener("keydown", onActivity);
     };
   }, [publicMode, draftRecordId, initialDraft?.recordId]);
+
+  // Poll for admin layout offers becoming ready (parity with ajax_layout_ready.php).
+  React.useEffect(() => {
+    if (!publicMode || adminEditMode) return;
+    const recordId = draftRecordId || initialDraft?.recordId;
+    if (!recordId) return;
+    if (!layoutOfferNoticesAwaiting(answers)) return;
+    let cancelled = false;
+    const poll = async () => {
+      try {
+        const response = await collaburoApi("/api/submissions", {
+          method: "POST",
+          body: JSON.stringify({ action: "get-progress-record", recordId }),
+        });
+        const payload = await response.json().catch(() => ({}));
+        if (cancelled || !payload?.ok || !payload.record) return;
+        const remoteOffers = payload.record.layoutOffers || payload.record.answers?._layoutOffers || {};
+        const remoteNotices = payload.record.layoutOfferNotices || payload.record.answers?._layoutOfferNotices || {};
+        const becameReady = Object.entries(remoteNotices).some(([areaId, notice]) => {
+          if (!notice || notice.state !== "ready") return false;
+          const local = answers._layoutOfferNotices?.[areaId];
+          return !local || local.state !== "ready";
+        });
+        setAnswers((current) => {
+          const nextOffers = { ...(current._layoutOffers || {}), ...remoteOffers };
+          const nextNotices = { ...(current._layoutOfferNotices || {}), ...remoteNotices };
+          if (
+            JSON.stringify(nextOffers) === JSON.stringify(current._layoutOffers || {})
+            && JSON.stringify(nextNotices) === JSON.stringify(current._layoutOfferNotices || {})
+          ) {
+            return current;
+          }
+          return { ...current, _layoutOffers: nextOffers, _layoutOfferNotices: nextNotices };
+        });
+        if (becameReady) {
+          setClientNotice({ kind: "success", message: "Layout options are ready — open the Layout step to choose a floor plan.", duration: 6000 });
+        }
+      } catch (_) {}
+    };
+    poll();
+    const timer = window.setInterval(poll, 12000);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
+  }, [publicMode, adminEditMode, draftRecordId, initialDraft?.recordId, JSON.stringify(answers._layoutOfferNotices || {})]);
   const cleanAnswerLabel = (value) => {
     if (Array.isArray(value)) return value.map(cleanAnswerLabel).filter(Boolean).join(", ");
     if (value && typeof value === "object") {
@@ -15327,6 +15519,60 @@ function ClientPreview({ steps, pricingRules, siteSettings, onSubmitRequest, onC
   const selectedRentalVenues = (venueStepForRentals?.venues || [])
     .filter((venue) => venue.active !== false && venue.visibility !== "admin_only")
     .filter((venue) => selectedVenueIdsForRentals.includes(venue.id));
+  const layoutStepForRentals = list.find((s) => s.stepType === "layout");
+  const layoutAreasForRentals = (() => {
+    const floorLayouts = layoutStepForRentals?.floorLayouts || {};
+    const customSpaces = layoutStepForRentals?.layoutSpaces || [];
+    const areas = [];
+    selectedRentalVenues.forEach((venue) => {
+      if (floorLayouts[venue.id]?.layouts?.length) {
+        areas.push({ id: venue.id, venueId: venue.id, name: venue.name });
+      }
+      const selectedSub = answers._venueSubSpaces?.[venue.id];
+      if (selectedSub && floorLayouts[selectedSub]?.layouts?.length) {
+        areas.push({ id: selectedSub, venueId: venue.id, name: selectedSub });
+      }
+      customSpaces.filter((space) => space.venueId === venue.id).forEach((space) => {
+        if (floorLayouts[space.id]?.layouts?.length) areas.push({ id: space.id, venueId: venue.id, name: space.name });
+      });
+    });
+    return areas;
+  })();
+  const awaitingLayoutOffers = layoutOfferNoticesAwaiting(answers);
+  const readyLayoutOffers = layoutOfferNoticesReady(answers);
+  const rentalVenueGate = (venue) => venueLayoutFloorReady(answers, venue.id, layoutAreasForRentals);
+  const applyLayoutRentalsAutofill = ({ venueId, recommendations = {}, clear = false } = {}) => {
+    if (!venueId) return;
+    setAnswers((current) => {
+      const groups = { ...(current.__rentalGroups || {}) };
+      let changed = false;
+      list.forEach((owner) => {
+        const fields = (owner.fields || []).filter((field) => field.type === "rental_group");
+        if (!fields.length) return;
+        const stepState = groups[owner.id] || {};
+        const byVenue = { ...(stepState.__byVenue || {}) };
+        const venueState = byVenue[venueId] || {};
+        const nextVenueState = clear
+          ? clearLayoutRecommendationRentalState(fields, venueId, venueState)
+          : applyLayoutRecommendationsToRentalState(fields, venueId, recommendations, venueState);
+        if (nextVenueState === venueState) return;
+        changed = true;
+        byVenue[venueId] = nextVenueState;
+        groups[owner.id] = { ...stepState, __byVenue: byVenue };
+      });
+      if (!changed) return current;
+      return { ...current, __rentalGroups: groups };
+    });
+    if (!clear && recommendations && Object.keys(recommendations).length) {
+      setLayoutRecommendations((current) => ({
+        ...current,
+        __byVenue: {
+          ...(current.__byVenue || {}),
+          [venueId]: addLayoutRecommendations(current.__byVenue?.[venueId] || {}, recommendations),
+        },
+      }));
+    }
+  };
   const rentalRequirementsForStep = (targetStep) => {
     const rentalFields = (targetStep?.fields || [])
       .filter((f) => f.type === "rental_group" && isFieldVisible(f, targetStep) && !fieldRuleState(f).disabled);
@@ -15804,7 +16050,8 @@ function ClientPreview({ steps, pricingRules, siteSettings, onSubmitRequest, onC
     const eventGroups = serviceGroups.filter((fc) => !setupGroups.includes(fc) && !cleanupGroups.includes(fc));
     const venueCosts = Array.isArray(venueCost?.venueCosts) ? venueCost.venueCosts : (venueCost ? [venueCost] : []);
     const spaceRentalTotal = venueCosts.reduce((sum, item) => sum + Number(item.total || 0), 0);
-    const spaceContentTotal = costTotal(rentalCost) + deliveryTotal + rentalExtrasTotal;
+    const layoutRentalsTbd = !adminEditMode && layoutOfferNoticesAwaiting(answers);
+    const spaceContentTotal = layoutRentalsTbd ? 0 : (costTotal(rentalCost) + deliveryTotal + rentalExtrasTotal);
     const cateringTotal = costTotal(cateringGroups);
     const setupTotal = costTotal(setupGroups);
     const eventTotal = costTotal(eventGroups);
@@ -16005,7 +16252,9 @@ function ClientPreview({ steps, pricingRules, siteSettings, onSubmitRequest, onC
         ];
       }),
     ]);
-    const spaceContentLines = [...flattenRentalGroups(rentalCost), ...resolvedDeliveryLines, ...rentalExtrasLines];
+    const spaceContentLines = layoutRentalsTbd
+      ? [{ label: "Pending floor layout options", group: "Space Content Rentals", meta: "TBD until layouts are ready", quantity: 1, total: 0 }]
+      : [...flattenRentalGroups(rentalCost), ...resolvedDeliveryLines, ...rentalExtrasLines];
     const cateringLines = flattenOptionGroups(cateringGroups);
     const setupLines = flattenOptionGroups(setupGroups);
     const eventLines = flattenOptionGroups(eventGroups);
@@ -16017,6 +16266,7 @@ function ClientPreview({ steps, pricingRules, siteSettings, onSubmitRequest, onC
       spaceLines, spaceContentLines, cateringLines, setupLines, eventLines, cleanupLines, deliveryLines: resolvedDeliveryLines,
       adminAdjustments: { ...costAdminAdjustments, additionalDiscount: adminAdditionalDiscount },
       calculatedSecurityDeposit,
+      layoutRentalsTbd,
       fmt,
     };
   };
@@ -16495,7 +16745,7 @@ function ClientPreview({ steps, pricingRules, siteSettings, onSubmitRequest, onC
           <>
             <div className="cv-cost-section-title">Total Quote:</div>
             {quoteLine("Space Rental", checkoutCostData.spaceRentalTotal, checkoutCostData.spaceLines, { suffix: costDaysSuffix(checkoutCostData) })}
-            {quoteLine("Space Content Rentals", splitContent.rentalsTotal, splitContent.rentalLines, { suffix: costDaysSuffix(checkoutCostData) })}
+            {quoteLine(checkoutCostData.layoutRentalsTbd ? "Space Content Rentals (TBD)" : "Space Content Rentals", splitContent.rentalsTotal, splitContent.rentalLines, { suffix: costDaysSuffix(checkoutCostData) })}
             {quoteLine("Space Extra Costs", splitContent.extrasTotal, splitContent.extrasLines, { editableRentalExtras: true })}
             {quoteLine("Catering Cost", checkoutCostData.cateringTotal, checkoutCostData.cateringLines)}
             {quoteLine("Set up Service Cost", checkoutCostData.setupTotal, checkoutCostData.setupLines)}
@@ -16641,18 +16891,20 @@ function ClientPreview({ steps, pricingRules, siteSettings, onSubmitRequest, onC
           )}
           <div className={"cv-progress-shell" + (progressScrollState.left ? " has-left-shadow" : "") + (progressScrollState.right ? " has-right-shadow" : "")}>
             <div className="cv-progress-bar" ref={progressBarRef} onScroll={updateProgressScrollState}>
-              {list.map((s, i) => (
+              {list.map((s, i) => {
+                const layoutReadyBadge = s.stepType === "layout" && readyLayoutOffers;
+                return (
                 <React.Fragment key={s.id}>
                   {i > 0 && <div className={"cv-progress-line" + (stepHasSavedData(s) ? " saved" : i <= stepIdx ? " done" : "")} />}
                   <div
-                    className={"cv-progress-step" + (submitState.status === "submitting" ? " is-locked" : "")}
+                    className={"cv-progress-step" + (submitState.status === "submitting" ? " is-locked" : "") + (layoutReadyBadge ? " has-layout-ready" : "")}
                     data-progress-step={i}
                     role="button"
                     tabIndex={submitState.status === "submitting" ? -1 : 0}
                     aria-disabled={submitState.status === "submitting" ? "true" : undefined}
-                    aria-label={`Step ${i + 1}: ${previewStepLabel(s.name) || s.name || "Untitled"}`}
+                    aria-label={`Step ${i + 1}: ${previewStepLabel(s.name) || s.name || "Untitled"}${layoutReadyBadge ? " — layout options ready" : ""}`}
                     aria-current={i === stepIdx ? "step" : undefined}
-                    title={s.name}
+                    title={layoutReadyBadge ? `${s.name} — layout options ready` : s.name}
                     onClick={() => goTo(i)}
                     onKeyDown={(e) => {
                       if (e.key === "Enter" || e.key === " ") {
@@ -16664,6 +16916,7 @@ function ClientPreview({ steps, pricingRules, siteSettings, onSubmitRequest, onC
                     <div className={"cv-progress-dot" + (i === stepIdx ? " active" : stepHasSavedData(s) ? " saved" : "")}>
                       <span>{i + 1}</span>
                       {stepHasSavedData(s) && <span className="cv-progress-check" aria-hidden="true">✓</span>}
+                      {layoutReadyBadge && <span className="cv-layout-alert-badge" aria-hidden="true">!</span>}
                     </div>
                     <span
                       className={"cv-progress-label" + (i === stepIdx ? " active" : stepHasSavedData(s) ? " saved" : "")}
@@ -16673,9 +16926,22 @@ function ClientPreview({ steps, pricingRules, siteSettings, onSubmitRequest, onC
                     </span>
                   </div>
                 </React.Fragment>
-              ))}
+                );
+              })}
             </div>
           </div>
+          {readyLayoutOffers && (
+            <div className="cv-layout-ready-sticky" role="status">
+              <strong>New</strong>
+              <span>Layout options are ready. Open the Layout step to choose a floor plan.</span>
+              <button type="button" className="btn sm" onClick={() => {
+                const layoutIdx = list.findIndex((s) => s.stepType === "layout");
+                if (layoutIdx >= 0) goTo(layoutIdx);
+              }}>
+                Go to Layout
+              </button>
+            </div>
+          )}
         </div>
         <div className="cv-divider" />
 
@@ -16737,6 +17003,8 @@ function ClientPreview({ steps, pricingRules, siteSettings, onSubmitRequest, onC
                           venues={selectedRentalVenues}
                           venueBookings={answers._venueBookings || {}}
                           fieldErrors={rentalFieldErrors}
+                          venueGate={rentalVenueGate}
+                          awaitingOffers={awaitingLayoutOffers}
                         />
                         {renderRentalGroupErrors()}
                       </>
@@ -16771,6 +17039,7 @@ function ClientPreview({ steps, pricingRules, siteSettings, onSubmitRequest, onC
                       answers={answers}
                       onAnswer={setAnswer}
                       onLayoutRecommendations={setLayoutRecommendations}
+                      onLayoutRentalsAutofill={applyLayoutRentalsAutofill}
                       offersGate={publicMode && !adminEditMode && !!(draftRecordId || initialDraft?.recordId)}
                     />
                     {rentalGroupFields.length > 0 && (
@@ -16784,6 +17053,8 @@ function ClientPreview({ steps, pricingRules, siteSettings, onSubmitRequest, onC
                           venues={selectedRentalVenues}
                           venueBookings={answers._venueBookings || {}}
                           fieldErrors={rentalFieldErrors}
+                          venueGate={rentalVenueGate}
+                          awaitingOffers={awaitingLayoutOffers}
                         />
                         {renderRentalGroupErrors()}
                       </>
@@ -16829,6 +17100,8 @@ function ClientPreview({ steps, pricingRules, siteSettings, onSubmitRequest, onC
                               venues={selectedRentalVenues}
                               venueBookings={answers._venueBookings || {}}
                               fieldErrors={rentalFieldErrors}
+                              venueGate={rentalVenueGate}
+                              awaitingOffers={awaitingLayoutOffers}
                             />
                             {renderRentalGroupErrors()}
                           </>

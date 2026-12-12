@@ -13,3 +13,5 @@ cloudflare-env.d.ts
 import/
 # Raw legacy database dump contains client data and credentials.
 muslim19_collaburospace.sql
+scripts/bench-contract-repair.mjs
+scripts/prod-contract-settings.json
